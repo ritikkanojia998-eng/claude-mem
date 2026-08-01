@@ -284,7 +284,8 @@ export async function processAgentResponse(
   agentName: string,
   projectRoot?: string,
   modelId?: string,
-  responseContext?: ResponseContext
+  responseContext?: ResponseContext,
+  emptyOutputReason?: string
 ): Promise<void> {
   const processingStartedAt = Date.now();
   session.lastGeneratorActivity = Date.now();
@@ -355,7 +356,7 @@ export async function processAgentResponse(
       sessionId: session.sessionDbId,
       outputClass,
       preview,
-      consecutiveInvalidOutputs: session.consecutiveInvalidOutputs,
+      ...(outputClass === 'idle' && emptyOutputReason ? { emptyOutputReason } : {}),
     });
 
     // Plain-text skip responses are intentionally ignored. Re-queueing them
@@ -369,6 +370,20 @@ export async function processAgentResponse(
   // accumulate toward a respawn across a healthy session.
   session.consecutiveInvalidOutputs = 0;
 
+  const { observations, summary } = parsed;
+
+  if (observations.length === 0 && summary?.skipped) {
+    logger.info('PARSER', `${agentName} returned an in-grammar no-op — confirming batch with nothing to store`, {
+      sessionId: session.sessionDbId,
+      outputClass: 'xml',
+      skipReason: summary.skip_reason ?? null,
+    });
+    await sessionManager.confirmClaimedMessages(session.sessionDbId);
+    session.earliestPendingTimestamp = null;
+    session.lastSummaryStored = false;
+    return;
+  }
+
   if (!session.memorySessionId) {
     logger.warn('SDK', 'memorySessionId not yet captured; deferring storage until next round', {
       sessionId: session.sessionDbId
@@ -380,7 +395,6 @@ export async function processAgentResponse(
     return;
   }
 
-  const { observations, summary } = parsed;
   const summaryForStore = normalizeSummaryForStorage(summary);
   const claimedMessages = sessionManager.getClaimedMessages(session.sessionDbId);
   const fileEvidence = extractObservationFileEvidence(claimedMessages);

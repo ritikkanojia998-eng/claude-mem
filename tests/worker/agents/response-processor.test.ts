@@ -1,5 +1,6 @@
 import { describe, it, expect, mock, beforeEach, afterEach, afterAll, spyOn } from 'bun:test';
 import { existsSync, readFileSync } from 'fs';
+import { join } from 'path';
 import { logger } from '../../../src/utils/logger.js';
 
 // Capture real exports before mock.module mutates the live namespace, then
@@ -211,6 +212,61 @@ describe('ResponseProcessor', () => {
   }
 
   describe('parsing observations from XML response', () => {
+    it('confirms an empty skip summary without opening the storage path', async () => {
+      const session = createMockSession();
+      const confirmSpy = spyOn(mockSessionManager, 'confirmClaimedMessages');
+      const resetSpy = spyOn(mockSessionManager, 'resetProcessingToPending');
+
+      await processAgentResponse(
+        '<skip_summary reason="all_events_private" />',
+        session,
+        mockDbManager,
+        mockSessionManager,
+        mockWorker,
+        100,
+        null,
+        'TestAgent',
+      );
+
+      expect(confirmSpy).toHaveBeenCalledWith(session.sessionDbId);
+      expect(resetSpy).not.toHaveBeenCalled();
+      expect(mockStoreObservations).not.toHaveBeenCalled();
+      expect(session.earliestPendingTimestamp).toBeNull();
+    });
+
+    it('confirms an empty skip before memory-session initialization', async () => {
+      const session = createMockSession({
+        memorySessionId: null,
+        earliestPendingTimestamp: Date.now() - 10000,
+        lastSummaryStored: true,
+      });
+      const confirmSpy = spyOn(mockSessionManager, 'confirmClaimedMessages');
+      const resetSpy = spyOn(mockSessionManager, 'resetProcessingToPending');
+
+      await processAgentResponse(
+        '<skip_summary reason="all_events_private" />',
+        session,
+        mockDbManager,
+        mockSessionManager,
+        mockWorker,
+        100,
+        null,
+        'TestAgent',
+      );
+
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(confirmSpy).toHaveBeenCalledWith(session.sessionDbId);
+      expect(resetSpy).not.toHaveBeenCalled();
+      expect(mockStoreObservations).not.toHaveBeenCalled();
+      expect(session.earliestPendingTimestamp).toBeNull();
+      expect(session.lastSummaryStored).toBe(false);
+      expect(logger.info).toHaveBeenCalledWith(
+        'PARSER',
+        expect.stringMatching(/returned an in-grammar no-op/),
+        expect.objectContaining({ skipReason: 'all_events_private', outputClass: 'xml' }),
+      );
+    });
+
     it('should parse single observation from response', async () => {
       const session = createMockSession({ project: 'repo-b/worktree' });
       const responseText = `
@@ -562,6 +618,156 @@ describe('ResponseProcessor', () => {
       expect(confirmClaimedMessages).toHaveBeenCalledWith(1);
       expect(session.earliestPendingTimestamp).toBeNull();
       expect(mockStoreObservations).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('empty-turn diagnostics (#3454)', () => {
+    it('reproduction: idle WARN at base had no emptyOutputReason; head adds it for non-text-blocks-only', async () => {
+      const reproPath = join(import.meta.dir, '../../fixtures/observer-empty-turn-repro-3454.txt');
+      const reproContent = readFileSync(reproPath, 'utf-8');
+      const previewMatch = /\bpreview=([^,}]*)/.exec(reproContent);
+      expect(previewMatch?.[1]).toBe('');
+      expect(reproContent).toContain('consecutiveInvalidOutputs=0');
+      expect(reproContent).toContain('outputClass=idle');
+      expect(reproContent).not.toContain('emptyOutputReason');
+
+      const confirmClaimedMessages = mock(() => Promise.resolve(0));
+      mockSessionManager = {
+        getMessageIterator: async function* () { yield* []; },
+        getPendingMessageStore: () => ({ confirmProcessed: mock(() => {}) }),
+        confirmClaimedMessages,
+      } as unknown as SessionManager;
+
+      const session = createMockSession();
+
+      await processAgentResponse(
+        '',
+        session,
+        mockDbManager,
+        mockSessionManager,
+        mockWorker,
+        100,
+        null,
+        'TestAgent',
+        undefined,
+        undefined,
+        undefined,
+        'non-text-blocks-only(tool_use)'
+      );
+
+      expect(logger.warn).toHaveBeenCalledWith(
+        'PARSER',
+        expect.stringMatching(/returned non-XML idle response/),
+        expect.objectContaining({ outputClass: 'idle', emptyOutputReason: 'non-text-blocks-only(tool_use)' })
+      );
+      const warnCall = (logger.warn as any).mock.calls.find(
+        (c: any[]) => typeof c[1] === 'string' && c[1].includes('non-XML idle response')
+      );
+      expect(warnCall[2]).not.toHaveProperty('consecutiveInvalidOutputs');
+      expect(confirmClaimedMessages).toHaveBeenCalledWith(1);
+    });
+
+    it('fault: consecutiveInvalidOutputs is removed from the non-XML WARN payload', async () => {
+      const confirmClaimedMessages = mock(() => Promise.resolve(0));
+      mockSessionManager = {
+        getMessageIterator: async function* () { yield* []; },
+        getPendingMessageStore: () => ({ confirmProcessed: mock(() => {}) }),
+        confirmClaimedMessages,
+      } as unknown as SessionManager;
+
+      const session = createMockSession();
+
+      await processAgentResponse(
+        '',
+        session,
+        mockDbManager,
+        mockSessionManager,
+        mockWorker,
+        100,
+        null,
+        'TestAgent'
+      );
+
+      expect(logger.warn).toHaveBeenCalledWith(
+        'PARSER',
+        expect.any(String),
+        expect.not.objectContaining({ consecutiveInvalidOutputs: expect.anything() })
+      );
+    });
+
+    it('negative-space: prose turn does not receive emptyOutputReason even when argument is supplied', async () => {
+      const confirmClaimedMessages = mock(() => Promise.resolve(0));
+      mockSessionManager = {
+        getMessageIterator: async function* () { yield* []; },
+        getPendingMessageStore: () => ({ confirmProcessed: mock(() => {}) }),
+        confirmClaimedMessages,
+      } as unknown as SessionManager;
+
+      const session = createMockSession();
+
+      await processAgentResponse(
+        'Skipping — nothing to record here.',
+        session,
+        mockDbManager,
+        mockSessionManager,
+        mockWorker,
+        100,
+        null,
+        'TestAgent',
+        undefined,
+        undefined,
+        undefined,
+        'blank-text'
+      );
+
+      expect(logger.warn).toHaveBeenCalledWith(
+        'PARSER',
+        expect.stringMatching(/non-XML prose response/),
+        expect.objectContaining({ outputClass: 'prose' })
+      );
+      // prose must NOT carry emptyOutputReason
+      const warnCall = (logger.warn as any).mock.calls.find(
+        (c: any[]) => typeof c[1] === 'string' && c[1].includes('non-XML prose response')
+      );
+      expect(warnCall).toBeDefined();
+      expect(warnCall[2]).not.toHaveProperty('emptyOutputReason');
+      expect(confirmClaimedMessages).toHaveBeenCalledWith(1);
+      expect(mockStoreObservations).not.toHaveBeenCalled();
+    });
+
+    it('fault (row 6): in-grammar skip_summary emits INFO no-op line without short-circuiting', async () => {
+      mockStoreObservations.mockImplementation(() => ({
+        observationIds: [],
+        summaryId: null,
+        createdAtEpoch: 1700000000000,
+      } as StorageResult));
+      (mockDbManager.getSessionStore as any) = () => ({
+        storeObservations: mockStoreObservations,
+        ensureMemorySessionIdRegistered: mock(() => {}),
+        getSessionById: mock(() => ({ memory_session_id: 'memory-session-456' })),
+      });
+
+      const session = createMockSession();
+
+      await processAgentResponse(
+        '<skip_summary reason="routine op"/>',
+        session,
+        mockDbManager,
+        mockSessionManager,
+        mockWorker,
+        100,
+        null,
+        'TestAgent'
+      );
+
+      expect(logger.info).toHaveBeenCalledWith(
+        'PARSER',
+        expect.stringMatching(/returned an in-grammar no-op/),
+        expect.objectContaining({ skipReason: 'routine op', outputClass: 'xml' })
+      );
+      expect(mockSessionManager.confirmClaimedMessages).toHaveBeenCalledWith(1);
+      expect(mockStoreObservations).not.toHaveBeenCalled();
+      expect(session.lastSummaryStored).toBe(false);
     });
   });
 
